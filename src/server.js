@@ -1,22 +1,24 @@
-// Gloop Indexer — HTTP server + indexer bootstrap
+// Gloop Indexer — HTTP server + indexer bootstrap (AUTO-DISCOVERY VERSION)
 //
-// HARDENED VERSION:
+// HARDENED + AUTO-DISCOVERY:
 //   - HTTP server starts FIRST so Railway healthchecks pass even if DB/indexer fail
-//   - DB and indexer init wrapped in their own try/catch so one failure doesn't kill the server
-//   - KeetaNet SDK lazy-loaded only when /api/wallet is called (large 23MB package, can fail to import on some Node versions)
-//   - Full error stack printed on any failure (instead of just .message)
-//   - /api/status endpoint reports which subsystems are alive vs degraded
-//   - unhandledRejection and uncaughtException handlers prevent silent crashes
+//   - DB and indexer init wrapped in their own try/catch
+//   - KeetaNet SDK lazy-loaded only when /api/wallet is called
+//   - Full error stack printed on any failure
+//   - /api/status reports which subsystems are alive vs degraded
+//   - /api/wallet/:address auto-discovers any tokens it sees in the wallet
+//   - POST /api/tokens/discover lets you manually add a known token address
 //
 // Endpoints:
-//   GET /api/health            - liveness check (no DB, always works)
-//   GET /api/status            - subsystem status (db, indexer, sdk)
-//   GET /api/network           - network-wide stats (requires DB)
-//   GET /api/tokens            - all tracked tokens with current stats + prices
-//   GET /api/tokens/:id        - single token detail
-//   GET /api/tokens/:id/history - snapshot history (for charts)
-//   GET /api/tx/recent         - recent transactions feed
-//   GET /api/wallet/:address   - live wallet holdings (requires KeetaNet SDK)
+//   GET  /api/health              - liveness check (no DB, always works)
+//   GET  /api/status              - subsystem status
+//   GET  /api/network             - network-wide stats (requires DB)
+//   GET  /api/tokens              - all tracked tokens with prices
+//   GET  /api/tokens/:id          - single token detail
+//   GET  /api/tokens/:id/history  - snapshot history for charts
+//   POST /api/tokens/discover     - manually add a token {address, symbol?}
+//   GET  /api/tx/recent           - recent transactions feed
+//   GET  /api/wallet/:address     - live wallet + auto-discover
 
 import express from 'express';
 import cors from 'cors';
@@ -26,37 +28,25 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 
-// ─────────────────────────────────────────────────────────────────────
-// Subsystem status flags. Endpoints check these before running queries
-// so we never throw because a dependency failed to init.
-// ─────────────────────────────────────────────────────────────────────
+// Subsystem status
 const status = {
-  http: false,        // set true once app.listen() callback fires
-  db: false,          // set true after bootstrapSchema() succeeds
-  indexer: false,     // set true after startIndexer() succeeds
-  sdk: null,          // 'ready' | 'failed' | null (not yet attempted)
+  http: false,
+  db: false,
+  indexer: false,
+  sdk: null,
   startTime: new Date().toISOString(),
-  errors: {           // last error message per subsystem (for debugging)
-    db: null,
-    indexer: null,
-    sdk: null,
-  }
+  errors: { db: null, indexer: null, sdk: null }
 };
 
-// Lazy imports — held in module scope, populated after successful import
 let dbModule = null;
 let pricesModule = null;
 let indexerModule = null;
 let keetaNetModule = null;
 
-/**
- * Pretty-print an error including its stack and any extra fields.
- * Critical for debugging deploy failures since `e.message` is often empty.
- */
 function logError(label, e) {
   console.error(`[server] ✗ ${label}:`);
   if (e == null) {
-    console.error('  (error was null/undefined — likely a programming bug, not a runtime error)');
+    console.error('  (error was null/undefined)');
     return;
   }
   console.error('  message :', e?.message || '(no message)');
@@ -67,10 +57,6 @@ function logError(label, e) {
   if (e?.address) console.error('  address :', e.address);
   console.error('  stack   :', e?.stack || '(no stack trace)');
 }
-
-// ─────────────────────────────────────────────────────────────────────
-// Helpers (no dependencies — always safe to use)
-// ─────────────────────────────────────────────────────────────────────
 
 function safe(row) {
   const out = {};
@@ -93,15 +79,11 @@ function rawToFloat(rawStr, decimals) {
   }
 }
 
-/**
- * Helper for endpoints that need the DB. Returns 503 if DB isn't ready
- * instead of throwing an uncaught error.
- */
 function requireDb(res) {
   if (!status.db || !dbModule) {
     res.status(503).json({
       error: 'database_unavailable',
-      detail: status.errors.db || 'Database not initialized. Check /api/status for subsystem health.',
+      detail: status.errors.db || 'Database not initialized. Check /api/status.',
       retry_in: '30s'
     });
     return false;
@@ -109,21 +91,15 @@ function requireDb(res) {
   return true;
 }
 
-/**
- * Helper for endpoints that need the KeetaNet SDK. Lazy-loads it on first
- * use so a missing SDK doesn't kill the whole server at startup.
- */
 async function getKeetaNet() {
   if (status.sdk === 'ready') return keetaNetModule;
   if (status.sdk === 'failed') return null;
-  // First attempt
   try {
     console.log('[server] lazy-loading @keetanetwork/keetanet-client …');
     const mod = await import('@keetanetwork/keetanet-client');
-    // The package may export as default, named, or directly — handle all cases
     keetaNetModule = mod.default || mod.KeetaNet || mod;
     if (!keetaNetModule || typeof keetaNetModule !== 'object') {
-      throw new Error(`SDK loaded but exports look wrong: typeof=${typeof keetaNetModule}, keys=${keetaNetModule ? Object.keys(keetaNetModule).slice(0, 5).join(',') : 'none'}`);
+      throw new Error(`SDK loaded but exports look wrong: typeof=${typeof keetaNetModule}`);
     }
     status.sdk = 'ready';
     console.log('[server] ✓ KeetaNet SDK loaded');
@@ -137,8 +113,7 @@ async function getKeetaNet() {
 }
 
 // ─────────────────────────────────────────────────────────────────────
-// Routes — order matters: register /api/health and /api/status BEFORE
-// anything that touches the DB, so they always work.
+// Routes
 // ─────────────────────────────────────────────────────────────────────
 
 app.get('/api/health', (req, res) => {
@@ -218,7 +193,6 @@ app.get('/api/tokens', async (req, res) => {
       ORDER BY t.is_base_token DESC, t.symbol ASC
     `);
     if (pricesModule) await pricesModule.enrichWithPrices(rows);
-
     for (const r of rows) {
       r.total_supply_float = rawToFloat(r.total_supply, r.decimals);
       r.volume_24h_float = rawToFloat(r.volume_24h_raw, r.decimals);
@@ -285,6 +259,30 @@ app.get('/api/tokens/:id/history', async (req, res) => {
   }
 });
 
+/**
+ * Manually register a token by address. When you get a real Keeta token
+ * address (from Discord, partner team, etc.), POST it here to start tracking.
+ *
+ * curl -X POST https://your-url/api/tokens/discover \
+ *   -H "Content-Type: application/json" \
+ *   -d '{"address":"keeta_aab...","symbol":"USDX"}'
+ */
+app.post('/api/tokens/discover', async (req, res) => {
+  if (!requireDb(res)) return;
+  if (!indexerModule?.manuallyDiscoverToken) {
+    return res.status(503).json({ error: 'indexer_not_ready' });
+  }
+  const { address, symbol } = req.body || {};
+  if (!address) return res.status(400).json({ error: 'address required in body' });
+  try {
+    const result = await indexerModule.manuallyDiscoverToken(address, symbol);
+    res.json(result);
+  } catch (e) {
+    logError('/api/tokens/discover error', e);
+    res.status(500).json({ error: e?.message || 'internal_error' });
+  }
+});
+
 app.get('/api/tx/recent', async (req, res) => {
   if (!requireDb(res)) return;
   try {
@@ -310,15 +308,15 @@ app.get('/api/tx/recent', async (req, res) => {
 });
 
 /**
- * Live wallet endpoint: lazy-loads KeetaNet SDK on first hit, then queries
- * the chain directly. Falls back to a 503 if SDK can't be loaded.
+ * Live wallet endpoint with AUTO-DISCOVERY.
+ * Queries the chain directly + adds any new tokens it sees to the indexer's tracking list.
  */
 app.get('/api/wallet/:address', async (req, res) => {
   const KeetaNet = await getKeetaNet();
   if (!KeetaNet) {
     return res.status(503).json({
       error: 'sdk_unavailable',
-      detail: status.errors.sdk || 'KeetaNet SDK failed to load. Check /api/status.'
+      detail: status.errors.sdk || 'KeetaNet SDK failed to load.'
     });
   }
   try {
@@ -327,7 +325,23 @@ app.get('/api/wallet/:address', async (req, res) => {
     const client = KeetaNet.UserClient.fromNetwork(process.env.KEETA_NETWORK || 'main', ephemeral);
 
     const balances = await client.allBalances(req.params.address);
-    if (!Array.isArray(balances)) return res.json({ holdings: [] });
+    if (!Array.isArray(balances)) return res.json({ holdings: [], discovered: 0 });
+
+    // Auto-discovery: tell the indexer about any new tokens we see
+    let discovered = 0;
+    let newlyAdded = [];
+    if (indexerModule?.discoverTokensFromWallet) {
+      try {
+        const result = await indexerModule.discoverTokensFromWallet(req.params.address);
+        discovered = result.discovered || 0;
+        newlyAdded = result.newly_added || [];
+        if (discovered > 0) {
+          console.log(`[server] auto-discovered ${discovered} new tokens from wallet ${req.params.address.slice(0,18)}…: ${newlyAdded.join(', ')}`);
+        }
+      } catch (e) {
+        console.warn('[server] auto-discovery failed:', e?.message || e);
+      }
+    }
 
     const holdings = [];
     for (const b of balances) {
@@ -371,68 +385,62 @@ app.get('/api/wallet/:address', async (req, res) => {
     });
 
     const total_value_usd = holdings.reduce((s, h) => s + (h.value_usd || 0), 0);
-    res.json({ address: req.params.address, total_value_usd, holdings });
+    res.json({
+      address: req.params.address,
+      total_value_usd,
+      holdings,
+      discovered,
+      newly_added: newlyAdded
+    });
   } catch (e) {
     logError('/api/wallet error', e);
     res.status(500).json({ error: e?.message || 'internal_error' });
   }
 });
 
-// Landing page so a browser hitting the root URL sees something useful
 app.get('/', (req, res) => {
   res.type('text/html').send(`<!doctype html><html><body style="font-family:system-ui;max-width:700px;margin:40px auto;padding:0 20px;line-height:1.6;background:#0d1419;color:#e8f3ee">
 <h1 style="color:#39ff9a">🟢 Gloop Indexer</h1>
 <p>Keeta blockchain indexer + analytics API for the Gloop dashboard.</p>
+<p style="font-size:12px;color:#5e7d78">Auto-discovers tokens as wallets connect. KTA base token tracked automatically.</p>
 <h2>Endpoints</h2>
 <ul>
-  <li><code><a href="/api/health" style="color:#39ff9a">/api/health</a></code> — liveness check</li>
-  <li><code><a href="/api/status" style="color:#39ff9a">/api/status</a></code> — subsystem health report</li>
-  <li><code><a href="/api/network" style="color:#39ff9a">/api/network</a></code> — chain-wide stats</li>
-  <li><code><a href="/api/tokens" style="color:#39ff9a">/api/tokens</a></code> — all tracked tokens</li>
-  <li><code>/api/tokens/:id</code> — single token</li>
-  <li><code>/api/tokens/:id/history</code> — chart data</li>
-  <li><code><a href="/api/tx/recent" style="color:#39ff9a">/api/tx/recent</a></code> — recent transactions</li>
-  <li><code>/api/wallet/:address</code> — live wallet holdings</li>
+  <li><code><a href="/api/health" style="color:#39ff9a">/api/health</a></code></li>
+  <li><code><a href="/api/status" style="color:#39ff9a">/api/status</a></code></li>
+  <li><code><a href="/api/network" style="color:#39ff9a">/api/network</a></code></li>
+  <li><code><a href="/api/tokens" style="color:#39ff9a">/api/tokens</a></code></li>
+  <li><code>/api/tokens/:id</code></li>
+  <li><code>/api/tokens/:id/history</code></li>
+  <li><code>POST /api/tokens/discover</code> — body: <code>{"address":"keeta_...","symbol":"OPT"}</code></li>
+  <li><code><a href="/api/tx/recent" style="color:#39ff9a">/api/tx/recent</a></code></li>
+  <li><code>/api/wallet/:address</code> — auto-discovers tokens in wallet</li>
 </ul>
-<p style="font-size:11px;color:#5e7d78;margin-top:30px">Hit <code>/api/status</code> to see which subsystems are alive vs degraded.</p>
 </body></html>`);
 });
 
-// ─────────────────────────────────────────────────────────────────────
-// Crash-prevention: surface any rejection/exception that escapes try/catch
-// ─────────────────────────────────────────────────────────────────────
 process.on('unhandledRejection', (reason) => {
   console.error('[server] !!! UNHANDLED PROMISE REJECTION !!!');
   if (reason instanceof Error) logError('unhandledRejection', reason);
   else console.error('  reason:', reason);
-  // Don't exit — keep serving requests
 });
 process.on('uncaughtException', (err) => {
   console.error('[server] !!! UNCAUGHT EXCEPTION !!!');
   logError('uncaughtException', err);
-  // Don't exit — keep serving requests
 });
 
-// ─────────────────────────────────────────────────────────────────────
-// STARTUP — HTTP server starts FIRST, then DB, then indexer.
-// Each step is isolated so one failure doesn't prevent the others.
-// ─────────────────────────────────────────────────────────────────────
 console.log('[server] ════════════════════════════════════════');
 console.log('[server] Gloop Indexer starting…');
 console.log('[server] NODE_VERSION =', process.version);
 console.log('[server] DATABASE_URL present:', !!process.env.DATABASE_URL);
-console.log('[server] KEETA_NETWORK =', process.env.KEETA_NETWORK || '(not set, will default to main)');
-console.log('[server] KEETA_TOKENS =', process.env.KEETA_TOKENS || '(not set — indexer will track 0 tokens)');
-console.log('[server] PORT =', process.env.PORT || '(not set, will use 8080)');
+console.log('[server] KEETA_NETWORK =', process.env.KEETA_NETWORK || '(will default to main)');
+console.log('[server] KEETA_TOKENS =', process.env.KEETA_TOKENS || '(none — auto-discovery only)');
+console.log('[server] PORT =', process.env.PORT || '(default 8080)');
 console.log('[server] ════════════════════════════════════════');
 
-// Step 1: Start HTTP server immediately so /api/health and /api/status work
 app.listen(PORT, () => {
   status.http = true;
   console.log(`[server] ✓ HTTP listening on :${PORT}`);
   console.log(`[server]   → Try /api/health and /api/status to verify`);
-
-  // Step 2: Initialize DB (in background — don't block HTTP server)
   initializeDatabase();
 });
 
@@ -447,23 +455,18 @@ async function initializeDatabase() {
     status.db = true;
     console.log('[server] ✓ database ready');
 
-    // Step 2.5: Load prices module (small, shouldn't fail)
     try {
       pricesModule = await import('./prices.js');
       console.log('[server] ✓ prices.js loaded');
     } catch (e) {
       logError('failed to load prices.js', e);
-      // Non-fatal — endpoints will just skip price enrichment
     }
 
-    // Step 3: Start indexer (in background)
     initializeIndexer();
   } catch (e) {
     status.errors.db = e?.message || String(e);
     logError('DATABASE INIT FAILED', e);
     console.error('[server] → API will run but DB endpoints will return 503');
-    console.error('[server] → Most common cause: Postgres not attached to this Railway project');
-    console.error('[server] → Fix: add a PostgreSQL database in the Railway UI, then redeploy');
   }
 }
 
@@ -479,8 +482,5 @@ async function initializeIndexer() {
   } catch (e) {
     status.errors.indexer = e?.message || String(e);
     logError('INDEXER FAILED TO START', e);
-    console.error('[server] → server still alive, but no new chain data will be collected');
-    console.error('[server] → Most common cause: KeetaNet SDK incompatibility with Node ESM');
-    console.error('[server] → API endpoints that depend on indexed data will return empty results');
   }
 }
