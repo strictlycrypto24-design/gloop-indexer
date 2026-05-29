@@ -1,8 +1,13 @@
 // Keeta chain indexer. Runs as a long-lived loop inside the Node process.
 //
+// AUTO-DISCOVERY VERSION:
+//   - On startup, discovers the native KTA base token address via SDK
+//   - Optional KEETA_TOKENS env var seeds additional known addresses
+//   - Invalid/malformed addresses are skipped with a warning (no crash)
+//   - discoverTokensFromWallet() lets the server add tokens it sees in wallets
+//
 // Strategy (works on free tier without subscriptions):
-//   1. Maintain a list of known token accounts. Seeded from KEETA_FIATS_BOOTSTRAP
-//      env var, expanded as we discover tokens via wallet queries.
+//   1. Maintain a list of known token accounts in the DB.
 //   2. Every POLL_INTERVAL_MS:
 //        - For each token: fetch info + recent history via client.history()
 //        - Diff vs last seen history → extract new transactions
@@ -10,23 +15,26 @@
 //        - Aggregate 24h volume + holder count
 //        - Insert a snapshot row
 //   3. Every PRUNE_INTERVAL_MS: drop transactions older than 7 days, snapshots older than 30 days.
-//
-// Why polling instead of subscriptions: the KeetaNet SDK doesn't expose
-// a public subscribe API yet. Polling at 60s intervals matches what most
-// free-tier indexers do and stays well under any rate limits.
 
 import KeetaNet from '@keetanetwork/keetanet-client';
 import { upsertToken, insertSnapshot, insertTransaction, pruneOldData, query } from './db.js';
 import { enrichWithPrices } from './prices.js';
 
 const NETWORK = process.env.KEETA_NETWORK || 'main';
-const POLL_INTERVAL_MS = parseInt(process.env.POLL_INTERVAL_MS || '60000', 10);    // 60s default
-const PRUNE_INTERVAL_MS = parseInt(process.env.PRUNE_INTERVAL_MS || '3600000', 10); // 1h default
+const POLL_INTERVAL_MS = parseInt(process.env.POLL_INTERVAL_MS || '60000', 10);
+const PRUNE_INTERVAL_MS = parseInt(process.env.PRUNE_INTERVAL_MS || '3600000', 10);
 
-// Seed token list. Comma-separated `symbol:account_id` pairs. Override via env.
-// Example: KEETA_TOKENS="USDX:keeta_aabxxx...,EURX:keeta_aabyyy..."
-// We DON'T hardcode addresses because they may change pre-launch. Users
-// paste theirs into Railway env vars.
+// Module state
+let userClient = null;
+let baseTokenAddress = null; // discovered native KTA address
+let lastHistoryHashByToken = new Map();
+// Tracks addresses we've already flagged as invalid so we don't spam logs every poll
+const invalidAddressSet = new Set();
+
+/**
+ * Parse the KEETA_TOKENS env var. Format: SYMBOL:address,SYMBOL:address,...
+ * Returns an array of {symbol, account_id}. Invalid entries logged + skipped.
+ */
 function parseBootstrapTokens() {
   const raw = process.env.KEETA_TOKENS || '';
   return raw.split(',')
@@ -39,9 +47,20 @@ function parseBootstrapTokens() {
     .filter(t => t.symbol && t.account_id);
 }
 
-// Module-level state
-let userClient = null;
-let lastHistoryHashByToken = new Map(); // token_id → last seen block hash
+/**
+ * Check whether a Keeta address string is even worth trying. The SDK
+ * throws "Key is the wrong length" for malformed inputs, which we want
+ * to catch BEFORE calling the SDK so we don't pollute the logs.
+ */
+function looksLikeValidKeetaAddress(addr) {
+  if (typeof addr !== 'string') return false;
+  if (!addr.startsWith('keeta_')) return false;
+  // Native Keeta addresses are base32-ish, typically 60+ chars
+  if (addr.length < 30) return false;
+  // Reject obvious placeholders
+  if (/placeholder|example|xxx|yyy/i.test(addr)) return false;
+  return true;
+}
 
 /**
  * Initialise the read-only KeetaNet client. We don't need a signer — only
@@ -58,56 +77,215 @@ function initKeetaClient() {
 }
 
 /**
- * Bootstrap: ensure every token in the env var exists in the DB.
- * Pulls metadata (name, symbol, decimals, supply) from the chain on first sight.
+ * Discover the native KTA base token's address by asking the SDK.
+ * Keeta exposes the base token through several possible methods depending
+ * on SDK version — we try each in order.
  */
-async function bootstrapTokens() {
+async function discoverBaseToken() {
   const client = initKeetaClient();
+  let addr = null;
+
+  // Method 1: SDK exposes a static base token account
+  try {
+    if (KeetaNet.lib.Account.baseToken) {
+      const baseAcc = KeetaNet.lib.Account.baseToken(NETWORK);
+      addr = baseAcc?.publicKeyString?.get?.() || baseAcc?.publicKeyString || null;
+      if (addr) console.log(`[indexer] discovered base token via Account.baseToken: ${addr.slice(0,18)}…`);
+    }
+  } catch (e) { /* keep trying */ }
+
+  // Method 2: Query the network info endpoint
+  if (!addr) {
+    try {
+      if (client.networkInfo) {
+        const info = await client.networkInfo();
+        addr = info?.baseToken || info?.base_token || null;
+        if (addr) console.log(`[indexer] discovered base token via client.networkInfo: ${addr.slice(0,18)}…`);
+      }
+    } catch (e) { /* keep trying */ }
+  }
+
+  // Method 3: Use the ephemeral account's allBalances — every account
+  // implicitly has the base token in its balance list (even at 0).
+  if (!addr) {
+    try {
+      const ephAddr = userClient._account?.publicKeyString?.get?.() || null;
+      if (ephAddr) {
+        const balances = await client.allBalances(ephAddr);
+        if (Array.isArray(balances)) {
+          const base = balances.find(b => b.isBaseToken === true);
+          addr = base?.token?.toString?.() || base?.token || null;
+          if (addr) console.log(`[indexer] discovered base token via allBalances scan: ${addr.slice(0,18)}…`);
+        }
+      }
+    } catch (e) { /* keep trying */ }
+  }
+
+  if (!addr || !looksLikeValidKeetaAddress(addr)) {
+    console.warn('[indexer] ⚠ Could not auto-discover native KTA address.');
+    console.warn('[indexer]   The indexer will still run, but KTA stats will be empty until');
+    console.warn('[indexer]   a real address is added via KEETA_TOKENS env var or wallet discovery.');
+    return null;
+  }
+
+  baseTokenAddress = addr;
+  // Save to DB
+  await upsertToken({
+    account_id: addr,
+    symbol: 'KTA',
+    name: 'Keeta',
+    decimals: 18,
+    category: 'crypto',
+    iso_code: null,
+    total_supply: '0',
+    is_base_token: true
+  });
+  console.log(`[indexer] ✓ native KTA tracked: ${addr}`);
+  return addr;
+}
+
+/**
+ * Bootstrap any extra tokens from the KEETA_TOKENS env var.
+ * Invalid addresses are skipped with a warning — no crash.
+ */
+async function bootstrapEnvTokens() {
   const seeded = parseBootstrapTokens();
   if (seeded.length === 0) {
-    console.warn('[indexer] No KEETA_TOKENS env var set. Indexer will run but track 0 tokens.');
-    console.warn('[indexer] Set KEETA_TOKENS=USD:keeta_xxx,EUR:keeta_yyy on Railway and restart.');
+    console.log('[indexer] no extra KEETA_TOKENS configured');
     return;
   }
 
   for (const { symbol, account_id } of seeded) {
+    if (!looksLikeValidKeetaAddress(account_id)) {
+      console.warn(`[indexer] ⚠ skipping ${symbol}: "${account_id}" doesn't look like a valid Keeta address`);
+      invalidAddressSet.add(account_id);
+      continue;
+    }
     try {
-      // Categorize: ISO 4217 codes (3 uppercase letters) → fiat, KTA → base, USDC/USDT/etc → stable
       const isIso = /^[A-Z]{3}$/.test(symbol);
       const category = (symbol === 'KTA') ? 'crypto'
                      : ['USDC','USDT','DAI','USDX','GUSD','BUSD','TUSD','FRAX'].includes(symbol) ? 'stable'
                      : isIso ? 'fiat' : 'token';
 
-      // Try to pull live info from chain
-      let name = symbol;
-      let decimals = 18;
-      let supply = '0';
-      try {
-        const tokenAccount = KeetaNet.lib.Account.fromPublicKeyString(account_id);
-        // The SDK exposes info via the chain query. We try the most common pattern.
-        const chainInfo = await client.chain(tokenAccount).catch(() => null);
-        if (chainInfo?.info?.name) name = chainInfo.info.name;
-        if (chainInfo?.info?.decimals != null) decimals = chainInfo.info.decimals;
-        if (chainInfo?.totalSupply != null) supply = chainInfo.totalSupply.toString().replace('n','');
-      } catch (e) {
-        // Chain query failed — fall back to defaults
-      }
-
       await upsertToken({
         account_id,
+        symbol,
+        name: symbol,
+        decimals: 18,
+        category,
+        iso_code: isIso ? symbol : null,
+        total_supply: '0',
+        is_base_token: symbol === 'KTA'
+      });
+      console.log(`[indexer] ✓ env-seeded ${symbol} → ${account_id.slice(0,18)}…`);
+    } catch (e) {
+      console.warn(`[indexer] failed to seed ${symbol}: ${e?.message || e}`);
+    }
+  }
+}
+
+/**
+ * PUBLIC: called by server.js whenever /api/wallet/:address is hit.
+ * Auto-adds any tokens we don't already know about to the tracking list.
+ * Returns the count of newly discovered tokens.
+ */
+export async function discoverTokensFromWallet(walletAddress) {
+  if (!looksLikeValidKeetaAddress(walletAddress)) {
+    return { discovered: 0, error: 'invalid_wallet_address' };
+  }
+  let client;
+  try {
+    client = initKeetaClient();
+  } catch (e) {
+    return { discovered: 0, error: 'sdk_init_failed' };
+  }
+
+  let balances;
+  try {
+    balances = await client.allBalances(walletAddress);
+  } catch (e) {
+    return { discovered: 0, error: e?.message || 'balance_fetch_failed' };
+  }
+  if (!Array.isArray(balances)) return { discovered: 0 };
+
+  // Get current set of known token addresses from DB
+  const known = await query(`SELECT account_id FROM tokens`);
+  const knownSet = new Set(known.map(r => r.account_id));
+
+  let discovered = 0;
+  const newlyAdded = [];
+  for (const b of balances) {
+    const tokenAddr = (b.token?.toString?.() || b.token || '').toString();
+    if (!looksLikeValidKeetaAddress(tokenAddr)) continue;
+    if (knownSet.has(tokenAddr)) continue;
+
+    // Extract metadata from balance info
+    const symbol = (b.info?.symbol || 'UNK').toUpperCase();
+    const name = b.info?.name || symbol;
+    const decimals = b.info?.decimals ?? 18;
+    const isIso = /^[A-Z]{3}$/.test(symbol);
+    const isStable = ['USDC','USDT','DAI','USDX','GUSD','BUSD','TUSD','FRAX'].includes(symbol);
+    const category = b.isBaseToken ? 'crypto'
+                   : isStable ? 'stable'
+                   : isIso ? 'fiat' : 'token';
+
+    try {
+      await upsertToken({
+        account_id: tokenAddr,
         symbol,
         name,
         decimals,
         category,
         iso_code: isIso ? symbol : null,
-        total_supply: supply,
-        is_base_token: symbol === 'KTA'
+        total_supply: '0',
+        is_base_token: !!b.isBaseToken
       });
-      console.log(`[indexer] bootstrapped token ${symbol} (${account_id.slice(0,12)}…)`);
+      discovered++;
+      newlyAdded.push(symbol);
+      console.log(`[indexer] ✓ auto-discovered ${symbol} (${name}) → ${tokenAddr.slice(0,18)}…`);
     } catch (e) {
-      console.warn(`[indexer] failed to bootstrap ${symbol}:`, e.message);
+      console.warn(`[indexer] auto-discover failed for ${symbol}: ${e?.message || e}`);
     }
   }
+
+  return { discovered, newly_added: newlyAdded };
+}
+
+/**
+ * PUBLIC: manually register a token by address (called from /api/tokens/discover endpoint).
+ * Tries to fetch metadata from chain; falls back to defaults if unavailable.
+ */
+export async function manuallyDiscoverToken(account_id, hintSymbol = null) {
+  if (!looksLikeValidKeetaAddress(account_id)) {
+    return { ok: false, error: 'invalid_address' };
+  }
+  const client = initKeetaClient();
+  let symbol = hintSymbol || 'UNK';
+  let name = symbol;
+  let decimals = 18;
+
+  // Try to fetch chain info
+  try {
+    const tokenAccount = KeetaNet.lib.Account.fromPublicKeyString(account_id);
+    const chainInfo = await client.chain(tokenAccount).catch(() => null);
+    if (chainInfo?.info?.name) name = chainInfo.info.name;
+    if (chainInfo?.info?.symbol) symbol = chainInfo.info.symbol.toUpperCase();
+    if (chainInfo?.info?.decimals != null) decimals = chainInfo.info.decimals;
+  } catch (e) {
+    // Fall back to whatever the caller passed
+  }
+
+  const isIso = /^[A-Z]{3}$/.test(symbol);
+  const isStable = ['USDC','USDT','DAI','USDX','GUSD','BUSD','TUSD','FRAX'].includes(symbol);
+  const category = isStable ? 'stable' : isIso ? 'fiat' : 'token';
+
+  await upsertToken({
+    account_id, symbol, name, decimals, category,
+    iso_code: isIso ? symbol : null,
+    total_supply: '0',
+    is_base_token: false
+  });
+  return { ok: true, token: { account_id, symbol, name, decimals, category } };
 }
 
 /**
@@ -115,24 +293,40 @@ async function bootstrapTokens() {
  * update aggregates, and write a fresh snapshot.
  */
 async function pollToken(token) {
-  const client = initKeetaClient();
-  const tokenAccount = KeetaNet.lib.Account.fromPublicKeyString(token.account_id);
+  if (invalidAddressSet.has(token.account_id)) return; // skip known-bad
 
-  // 1. Fetch recent history (the SDK returns blocks affecting this account)
+  let tokenAccount;
+  try {
+    tokenAccount = KeetaNet.lib.Account.fromPublicKeyString(token.account_id);
+  } catch (e) {
+    // Address is malformed — flag it so we don't keep trying every poll
+    if (!invalidAddressSet.has(token.account_id)) {
+      console.warn(`[indexer] ⚠ ${token.symbol}: invalid address, will skip future polls. (${e?.message || e})`);
+      invalidAddressSet.add(token.account_id);
+    }
+    return;
+  }
+
+  const client = initKeetaClient();
+
+  // 1. Fetch recent history
   let history = [];
   try {
     history = await client.history({ account: tokenAccount }) || [];
-  } catch (e) {
-    // Some SDK versions accept a positional arg or different shape — try fallback
+  } catch (e1) {
     try {
       history = await client.history(tokenAccount) || [];
     } catch (e2) {
-      console.warn(`[indexer] history fetch failed for ${token.symbol}:`, e2.message);
+      // Don't spam — log once per token per session
+      if (!invalidAddressSet.has(`history:${token.account_id}`)) {
+        console.warn(`[indexer] history unavailable for ${token.symbol}: ${e2?.message || e2}`);
+        invalidAddressSet.add(`history:${token.account_id}`);
+      }
       return;
     }
   }
 
-  // 2. Find new transactions since last poll
+  // 2. Find new transactions
   const lastSeen = lastHistoryHashByToken.get(token.account_id);
   let newTxCount = 0;
   let volume24hRaw = 0n;
@@ -140,13 +334,11 @@ async function pollToken(token) {
   const cutoff = now - 24 * 3600 * 1000;
 
   for (const entry of history) {
-    // Each entry shape depends on SDK version. Common fields: hash, block, operations, time
     const blockHash = entry?.hash || entry?.block?.hash || JSON.stringify(entry).slice(0, 64);
     const blockTime = entry?.time ? new Date(entry.time) : new Date(now);
     const ops = entry?.block?.operations || entry?.operations || [];
 
     for (const op of ops) {
-      // Only count transfers of THIS token
       const opTokenId = op?.token?.toString?.() || op?.token || null;
       if (opTokenId && !opTokenId.includes(token.account_id.slice(-12))) continue;
 
@@ -155,7 +347,6 @@ async function pollToken(token) {
       const fromAcct = op?.from?.toString?.() || op?.from || null;
       const toAcct = op?.to?.toString?.() || op?.to || null;
 
-      // Insert tx (idempotent on block_hash)
       await insertTransaction({
         block_hash: `${blockHash}:${opType}:${fromAcct?.slice(0,12)||'?'}->${toAcct?.slice(0,12)||'?'}`,
         block_time: blockTime,
@@ -166,19 +357,16 @@ async function pollToken(token) {
         op_type: opType
       });
       newTxCount++;
-
-      if (blockTime.getTime() >= cutoff) {
-        volume24hRaw += amount;
-      }
+      if (blockTime.getTime() >= cutoff) volume24hRaw += amount;
     }
 
-    if (blockHash === lastSeen) break; // caught up to last poll
+    if (blockHash === lastSeen) break;
   }
   if (history[0]) {
     lastHistoryHashByToken.set(token.account_id, history[0]?.hash || history[0]?.block?.hash);
   }
 
-  // 3. Update holder count: count distinct accounts with balance > 0 in DB
+  // 3. Holder count
   const holderRow = await query(
     `SELECT COUNT(DISTINCT account_id)::int AS n
      FROM holder_balances WHERE token_id = $1 AND balance_raw > 0`,
@@ -186,7 +374,7 @@ async function pollToken(token) {
   );
   const holderCount = holderRow[0]?.n || 0;
 
-  // 4. Get tx count in last 24h from DB
+  // 4. 24h tx count
   const txCountRow = await query(
     `SELECT COUNT(*)::int AS n FROM transactions
      WHERE token_id = $1 AND block_time >= NOW() - INTERVAL '24 hours'`,
@@ -194,7 +382,7 @@ async function pollToken(token) {
   );
   const txCount24h = txCountRow[0]?.n || 0;
 
-  // 5. Get 24h volume (sum) from DB — more accurate than what we accumulated this cycle
+  // 5. 24h volume
   const volRow = await query(
     `SELECT COALESCE(SUM(amount_raw), 0)::text AS vol FROM transactions
      WHERE token_id = $1 AND block_time >= NOW() - INTERVAL '24 hours'`,
@@ -202,14 +390,14 @@ async function pollToken(token) {
   );
   const volume24h = volRow[0]?.vol || '0';
 
-  // 6. Write snapshot row (charts query these)
+  // 6. Write snapshot
   await insertSnapshot({
     account_id: token.account_id,
     total_supply: token.total_supply || null,
     holder_count: holderCount,
     tx_count_24h: txCount24h,
     volume_24h_raw: volume24h,
-    price_usd: null,        // filled at /api/tokens response time, not stored here
+    price_usd: null,
     price_change_24h: null
   });
 
@@ -218,9 +406,6 @@ async function pollToken(token) {
   }
 }
 
-/**
- * Run one full poll cycle across all tracked tokens.
- */
 async function pollAllTokens() {
   const tokens = await query(`SELECT account_id, symbol, decimals, total_supply FROM tokens`);
   if (tokens.length === 0) return;
@@ -228,29 +413,36 @@ async function pollAllTokens() {
     try {
       await pollToken(tok);
     } catch (e) {
-      console.warn(`[indexer] poll failed for ${tok.symbol}:`, e.message);
+      console.warn(`[indexer] poll failed for ${tok.symbol}: ${e?.message || e}`);
     }
   }
 }
 
 /**
- * Public entry point: start the indexer loop. Returns immediately —
- * the loop runs forever in the background.
+ * Public entry point: start the indexer loop.
  */
 export async function startIndexer() {
-  await bootstrapTokens();
+  // Auto-discover the native KTA address first
+  try {
+    await discoverBaseToken();
+  } catch (e) {
+    console.warn('[indexer] base token discovery failed:', e?.message || e);
+  }
 
-  // Run first poll immediately (so the dashboard has data within seconds of deploy)
-  pollAllTokens().catch(e => console.error('[indexer] first poll error:', e.message));
+  // Bootstrap any env-configured tokens
+  await bootstrapEnvTokens();
+
+  // First poll runs immediately
+  pollAllTokens().catch(e => console.error('[indexer] first poll error:', e?.message || e));
 
   // Subsequent polls
   setInterval(() => {
-    pollAllTokens().catch(e => console.error('[indexer] poll error:', e.message));
+    pollAllTokens().catch(e => console.error('[indexer] poll error:', e?.message || e));
   }, POLL_INTERVAL_MS);
 
-  // Periodic pruning so the DB stays small enough for the free tier
+  // Prune old data
   setInterval(() => {
-    pruneOldData().catch(e => console.error('[indexer] prune error:', e.message));
+    pruneOldData().catch(e => console.error('[indexer] prune error:', e?.message || e));
   }, PRUNE_INTERVAL_MS);
 
   console.log(`[indexer] started — polling every ${POLL_INTERVAL_MS / 1000}s, pruning every ${PRUNE_INTERVAL_MS / 60000}m`);
